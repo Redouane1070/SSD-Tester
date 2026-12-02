@@ -14,6 +14,8 @@ jobs:
         run: |
           $tokens = $null
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'Test-SSD.ps1'), [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count) { $errors | Format-List | Out-Host; throw 'PowerShell syntax errors' }
+          foreach ($file in @('Test-SSD.ps1','Read-Samples.ps1')) {
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count) { $errors | Format-List | Out-Host; throw "PowerShell syntax errors in $file" }
+          }
           .\Test-SSD.ps1 -SelfTest
