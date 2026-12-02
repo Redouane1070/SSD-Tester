@@ -89,6 +89,7 @@ function Analyze($j){
         Uncorrectable187=(Raw $t 187);ECC195=(Raw $t 195);CRC199=(Raw $t 199)
         SelfTest='Not run';Notes=(@($bad)+@($missing)+@($warn) -join '; ')
         Device='';BridgeMode='';RawFile=''
+        WindowsModel='';WindowsSerial='';RawStatus='Not run';RawSamples='';RawMiB=$null;RawMBps=$null;RawMaxLatencyMs=$null;RawError=''
     }
 }
 if($SelfTest){
@@ -123,7 +124,11 @@ foreach($p in @($env:ProgramFiles,[Environment]::GetEnvironmentVariable('Program
 $cmd=Get-Command smartctl.exe -ErrorAction SilentlyContinue
 if($cmd){$paths+=$cmd.Source}
 $smart=$paths | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
-if(-not $smart){throw 'smartctl.exe not found. Run SETUP.bat.'}
+$script:rawOnly=-not [bool]$smart
+$script:smartMisses=0
+$script:preferredMode='auto'
+if($script:rawOnly){Write-Host 'smartctl not found: raw-only mode available without installing anything.' -ForegroundColor Yellow}
+if(-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Read-Samples.ps1'))){throw 'Read-Samples.ps1 missing. Download the entire repository.'}
 $session=Join-Path $PSScriptRoot ('Results\'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+$PID)
 $rawDir=Join-Path $session 'raw-smart'
 New-Item -ItemType Directory -Path $rawDir -Force | Out-Null
@@ -146,27 +151,73 @@ function Get-Eligible {
 function Is-Eligible([int]$Number){return (@(Get-Eligible | Where-Object Number -eq $Number).Count -eq 1)}
 function Read-Drive([int]$Number){
     $device="/dev/pd$Number";$best=$null
-    foreach($mode in @('auto','sat','sat,12','sat,16')){
+    if($script:rawOnly){return [pscustomobject]@{Json=$null;Mode='raw-only';File=''}}
+    $modes=@($script:preferredMode)+@('auto','sat','sat,12','sat,16' | Where-Object {$_ -ne $script:preferredMode})
+    foreach($mode in $modes){
         if(-not (Is-Eligible $Number)){break}
         Write-Host "Reading disk $Number ($mode)..."
-        $r=Invoke-Smart @('-a','-j','-d',$mode,$device)
+        $r=Invoke-Smart @('-a','-j','-d',$mode,$device) 4
         if($r.TimedOut){Write-Host 'Timed out.' -ForegroundColor Yellow;continue}
         if($r.Json){
             $r | Add-Member -NotePropertyName Mode -NotePropertyValue $mode
             if($null -eq $best){$best=$r}
             if($r.Json.ata_smart_attributes.table -and $r.Json.model_name -and $r.Json.serial_number){
                 $best=$r
-                if(($r.Json.smartctl.exit_status -band 7) -eq 0){break}
+                if(($r.Json.smartctl.exit_status -band 7) -eq 0){$script:preferredMode=$mode;break}
             }
         }
     }
     if(-not $best){$best=[pscustomobject]@{Json=$null;Mode='none';File=''}}
+    if($best.Json.ata_smart_attributes.table -and $best.Json.model_name -and $best.Json.serial_number){
+        $script:smartMisses=0
+    }else{
+        $script:smartMisses++
+        if($script:smartMisses -ge 2){
+            $script:rawOnly=$true
+            Write-Host 'Two consecutive SMART failures. Switching to raw-only for speed. Press M to retry SMART later.' -ForegroundColor Yellow
+        }
+    }
     return $best
+}
+function Raw-Inspect([int]$Number,$row,$originalDisk){
+    if(-not (Is-Eligible $Number)){ $row.RawStatus='UNAVAILABLE';$row.RawError='Disk no longer eligible';return }
+    $now=Get-Disk -Number $Number
+    if([long]$now.Size -ne [long]$originalDisk.Size -or [string]$now.UniqueId -ne [string]$originalDisk.UniqueId){
+        $row.RawStatus='UNAVAILABLE';$row.RawError='Disk identity changed';return
+    }
+    Write-Host 'Read-only sampling: 16 locations / 256 MiB (15 second worker deadline)...' -ForegroundColor Cyan
+    $script:attempt++
+    $base=Join-Path $rawDir ('read-{0:D4}' -f $script:attempt)
+    $out=$base+'.json';$err=$base+'.stderr.txt'
+    $worker=Join-Path $PSScriptRoot 'Read-Samples.ps1'
+    $args='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$worker+'" -Number '+$Number+' -ExpectedBytes '+[long]$originalDisk.Size
+    $p=$null
+    try{
+        $p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $args -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+        if(-not $p.WaitForExit(15000)){
+            try{$p.Kill();[void]$p.WaitForExit(1000)}catch{}
+            $row.RawStatus='TIMEOUT';$row.RawError='15 second deadline; drive or adapter may be slow/unresponsive'
+        }else{
+            $r=Get-Content -LiteralPath $out -Raw | ConvertFrom-Json
+            $row.RawStatus=[string]$r.Status
+            $row.RawSamples="$($r.SamplesPassed)/$($r.SamplesTotal)"
+            $row.RawMiB=$r.MiBRead;$row.RawMBps=$r.MBps;$row.RawMaxLatencyMs=$r.MaxLatencyMs
+            $row.RawError=[string]$r.Error
+        }
+    }catch{
+        $row.RawStatus='UNAVAILABLE';$row.RawError=$_.Exception.Message
+    }finally{if($p){$p.Dispose()}}
+    if($row.RawStatus -ne 'PASS' -and $row.Verdict -in @('GOOD','EXCELLENT')){
+        $row.Verdict='CAUTION';$row.Notes+='; Raw read test not passed; adapter or drive may be responsible'
+    }
+    if($row.RawStatus -eq 'PASS' -and $row.Verdict -eq 'UNKNOWN'){
+        $row.Notes+='; Sampled reads passed, health/wear remains UNKNOWN'
+    }
 }
 function Save-Reports {
     $script:rows | Export-Csv -LiteralPath (Join-Path $session 'inventory.csv') -NoTypeInformation -Encoding UTF8
     $style='<style>body{font-family:Segoe UI,Arial;margin:24px}table{border-collapse:collapse;font-size:12px}th,td{border:1px solid #bbb;padding:6px;vertical-align:top}th{background:#eee}</style>'
-    $script:rows | Select-Object Time,Model,Serial,Verdict,CapacityTB,Wear177,WrittenTB,RatedUsedPct,PowerOnHours,TempC,SelfTest,Notes,RawFile | ConvertTo-Html -Title 'SSD inspection' -Head $style -PreContent '<h1>SSD inspection</h1><p>Preliminary SMART screening only. See CSV for all metrics.</p>' | Set-Content -LiteralPath (Join-Path $session 'summary.html') -Encoding UTF8
+    $script:rows | Select-Object Time,Model,Serial,Verdict,CapacityTB,Wear177,WrittenTB,RatedUsedPct,PowerOnHours,TempC,SelfTest,WindowsModel,WindowsSerial,RawStatus,RawSamples,RawMiB,RawMBps,RawMaxLatencyMs,RawError,Notes,RawFile | ConvertTo-Html -Title 'SSD inspection' -Head $style -PreContent '<h1>SSD inspection</h1><p>Preliminary SMART / sampled read screening only. Read PASS is not a health verdict. See CSV for all metrics.</p>' | Set-Content -LiteralPath (Join-Path $session 'summary.html') -Encoding UTF8
 }
 function Store($row){
     if($row.InventoryEligible){
@@ -183,9 +234,10 @@ function Show($row){
     $color=switch($row.Verdict){'EXCELLENT'{'Green'};'GOOD'{'Green'};'CAUTION'{'Yellow'};'BAD'{'Red'};default{'Gray'}}
     Write-Host ('='*65)
     Write-Host "$($row.Verdict) | $($row.Model) | $($row.Serial)" -ForegroundColor $color
-    $row | Select-Object CapacityTB,Wear177,WrittenTB,RatedTBW,RatedUsedPct,PowerOnHours,PowerCycles,TempC,Firmware,SMART,Reallocated5,Reserve179,ProgramFail181,EraseFail182,BadBlocks183,Uncorrectable187,ECC195,CRC199,SelfTest,Notes | Format-List | Out-Host
+    $row | Select-Object CapacityTB,Wear177,WrittenTB,RatedTBW,RatedUsedPct,PowerOnHours,PowerCycles,TempC,Firmware,SMART,Reallocated5,Reserve179,ProgramFail181,EraseFail182,BadBlocks183,Uncorrectable187,ECC195,CRC199,SelfTest,WindowsModel,WindowsSerial,RawStatus,RawSamples,RawMiB,RawMBps,RawMaxLatencyMs,RawError,Notes | Format-List | Out-Host
     $verified=@($script:rows | Where-Object InventoryEligible -eq $true)
-    Write-Host "Inventory: $($verified.Count)/17 identified SSDs"
+    Write-Host "Inventory: $($verified.Count)/17 SMART-identified SSDs; $(@($script:rows | Where-Object InventoryEligible -eq $false).Count) unverified records (may include retries)"
+    Write-Host "Raw read passes: $(@($script:rows | Where-Object RawStatus -eq 'PASS').Count)"
     foreach($k in $Expected.Keys){$n=@($verified | Where-Object InventoryModel -eq $k).Count;Write-Host "  $k : $n / $($Expected[$k])"}
     foreach($v in @('EXCELLENT','GOOD','CAUTION','BAD','UNKNOWN')){Write-Host "  $v : $(@($script:rows | Where-Object Verdict -eq $v).Count)"}
     Write-Host "Reports: $session"
@@ -196,7 +248,7 @@ function Last-Test($j){
     return ''
 }
 function Short-Test([int]$Number,$before,$row){
-    if(-not $row.InventoryEligible){Write-Host 'Cannot confirm SSD identity; short test refused.';return $row}
+    if(-not $smart -or -not $row.InventoryEligible){Write-Host 'Cannot confirm SSD identity or SMART unavailable; short test refused.';return $row}
     if((Read-Host 'Seller permits drive-internal short self-test? Type YES') -cne 'YES'){return $row}
     if(-not (Is-Eligible $Number)){return $row}
     $device="/dev/pd$Number";$mode=$before.Mode
@@ -238,10 +290,14 @@ Write-Host 'Disconnect adapter and removable disks now. Keep the tool on interna
 [void](Read-Host 'Press Enter when disconnected')
 $baseline=@(Get-Disk | ForEach-Object Number)
 Write-Host "Protected startup disk numbers: $($baseline -join ', ')"
-Write-Host 'Connect ONE USB SATA SSD. Press Q to finish.'
+Write-Host 'Connect ONE USB SATA SSD. Q = finish; M = toggle SMART/raw-only.'
 $seen=@()
 while($true){
-    if([Console]::KeyAvailable){$key=[Console]::ReadKey($true).KeyChar;if($key -eq 'q'){break}}
+    if([Console]::KeyAvailable){
+        $key=[Console]::ReadKey($true).KeyChar
+        if($key -eq 'q'){break}
+        if($key -eq 'm' -and $smart){$script:rawOnly=-not $script:rawOnly;$script:smartMisses=0;Write-Host "Raw-only mode: $script:rawOnly"}
+    }
     $current=@(Get-Eligible)
     $seen=@($seen | Where-Object {$_ -in @($current | ForEach-Object Number)})
     $new=@($current | Where-Object {$_.Number -notin $seen})
@@ -260,17 +316,30 @@ while($true){
     $read=Read-Drive $number
     $row=Analyze $read.Json
     $row.Device="/dev/pd$number";$row.BridgeMode=$read.Mode;$row.RawFile=$read.File
-    if(-not $row.Model){$row.Model="Unidentified USB disk $number"}
+    $row.WindowsModel=[string]$d.FriendlyName;$row.WindowsSerial=[string]$d.SerialNumber
+    if(-not $row.Model){$row.Model="USB disk $number ($($d.FriendlyName))"}
+    if($null -eq $row.CapacityTB -and $d.Size){$row.CapacityTB=[math]::Round($d.Size/1e12,3)}
+    if($row.Verdict -eq 'UNKNOWN' -or -not $read.Json.ata_smart_attributes.table){
+        Raw-Inspect $number $row $d
+    }
     Store $row;Show $row
     Write-Host 'Disconnect safely and wait until Windows removes disk, then connect next SSD.'
-    Write-Host 'S = optional short self-test; R = retry; Q = finish.'
+    Write-Host 'D = raw read test; M = toggle SMART/raw-only for next drive; R = retry; S = optional short self-test; Q = finish.'
     $finished=$false
     while(Is-Eligible $number){
         if([Console]::KeyAvailable){
             $k=[Console]::ReadKey($true).KeyChar
             if($k -eq 'q'){$finished=$true;break}
             if($k -eq 'r'){$seen=@($seen | Where-Object {$_ -ne $number});break}
-            if($k -eq 's'){$row=Short-Test $number $read $row;Store $row;Show $row;Write-Host 'Disconnect when safe; R to retry; Q to finish.'}
+            if($k -eq 'm' -and $smart){$script:rawOnly=-not $script:rawOnly;$script:smartMisses=0;Write-Host "Raw-only mode: $script:rawOnly"}
+            if($k -eq 'd'){Raw-Inspect $number $row $d;Save-Reports;Show $row}
+            if($k -eq 's'){
+                $updated=Short-Test $number $read $row
+                foreach($prop in @('WindowsModel','WindowsSerial','RawStatus','RawSamples','RawMiB','RawMBps','RawMaxLatencyMs','RawError')){$updated.$prop=$row.$prop}
+                if($updated.RawStatus -notin @('Not run','PASS') -and $updated.Verdict -in @('GOOD','EXCELLENT')){$updated.Verdict='CAUTION'}
+                $row=$updated;Store $row;Show $row
+                Write-Host 'Disconnect when safe; R to retry; Q to finish.'
+            }
         }
         Start-Sleep -Milliseconds 400
     }
